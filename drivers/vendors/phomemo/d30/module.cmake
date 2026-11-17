@@ -1,7 +1,7 @@
 # Phomemo D30 (Bluetooth Classic SPP). docs/protocols/phomemo-d30.md
 prn_add_module(phomemo_d30
     SOURCES ${CMAKE_CURRENT_LIST_DIR}/d30_app.c ${CMAKE_CURRENT_LIST_DIR}/d30_proto.c
-    TARGETS m33
+    TARGETS m33 m0p
     KIND app
     VERSION 0.1.0
     DESCRIPTION "Phomemo D30 label printer"
