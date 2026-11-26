@@ -1161,8 +1161,33 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
     padding: 8px;
     margin: 8px 0;
     background: #262626;
+    min-width: 0;
+    max-width: 100%;
 }
-.sub-form h3 { margin-top: 0; }
+.sub-form h3 { margin: 0 0 8px; }
+/* Labels were inline, so a name field and the model menu sat on one line and
+   ran out of the dialog. A control is the width of its cell. */
+.sub-form label {
+    display: block;
+    margin: 8px 0 4px;
+    font-size: 13px;
+    color: var(--muted);
+}
+.sub-form .checks label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 8px 0 0;
+    color: var(--text);
+}
+.sub-form input:not([type="checkbox"]),
+.sub-form select {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+}
+.sub-form .picker-actions { margin-top: 12px; }
 
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 13px; margin: 0 0 8px; }
 .kv dt { color: var(--muted); }
@@ -1195,8 +1220,18 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .confirm-panel { max-width: 420px; }
 #confirm-text { margin: 4px 0 12px; }
 
-.picker-panel .row { display: flex; gap: 8px; }
-.picker-panel .row > * { flex: 1; }
+/* flex items default to min-width: auto, and a text input's minimum is
+   about 20 characters. Three of those (density, speed, copies) were wider
+   than the dialog, so the last field painted past the border, the panel
+   grew a horizontal scrollbar, and Save printer sat on the Scan menu. */
+.picker-panel .row {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+}
+.picker-panel .row > * { flex: 1 1 0; min-width: 0; }
+.picker-panel .row label { margin-top: 0; }
 
 /* every dialog root (the pm220 ones have their own rules above) */
 [data-overlay] {
@@ -1213,14 +1248,25 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #confirm { z-index: 40; }
 #printers .picker-panel, #media .picker-panel, #vars .picker-panel { width: min(640px, 96vw); max-width: 640px; }
 
+/* One row: label, a select that can shrink, then Scan/Close. width:100% on
+   the select sized it to the whole row and painted it over the buttons. */
 .scan-for {
     display: flex;
     align-items: center;
+    flex-wrap: nowrap;
     gap: 8px;
-    margin: 8px 0 0;
+    margin: 12px 0 0;
+    min-width: 0;
+    max-width: 100%;
+}
+.scan-for label { flex: none; font-size: 13px; }
+.scan-for select {
+    flex: 1 1 0;
+    min-width: 0;
+    width: 0;
     font-size: 13px;
 }
-.scan-for select {
-    flex: 1;
-    min-width: 0;
+#printers-actions {
+    flex: none;
+    flex-wrap: nowrap;
 }
