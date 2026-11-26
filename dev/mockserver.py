@@ -117,6 +117,8 @@ def reset_state():
             "cancel": set(),
             "late_named": False,
             "connects": [],        # every printer.connect, for the e2e suite
+            "scans": [],           # every printer.scan, {ms, driver}; ms 0 is a stop
+            "scan_gen": 0,         # bumped by a new scan, a stop, and reset; an old look then stops
             "pex": {n: (None if OPTS["pex_stopped"] else "running") for n in pex_names()},   # None: installed, not loaded
             "pex_ops": [],         # every pex.load / start / stop / unload, as "op name"
             "pool_drivers": OPTS["pool_drivers"],   # LATE is in printer.devices once a scan has named it
@@ -191,6 +193,8 @@ def test_op(name, p):
         return {"jobs": S["jobs"]}
     if name == "test.connects":
         return {"connects": S["connects"]}
+    if name == "test.scans":
+        return {"scans": S.get("scans", [])}
     if name == "test.pex_ops":
         return {"ops": S["pex_ops"]}
     if name == "test.set":
@@ -264,22 +268,43 @@ def printer_op(name, p):
     if name == "printer.drivers":
         return {"drivers": drivers_caps()}
     if name == "printer.scan":
+        try:
+            ms = int(p.get("ms", 8000))
+        except (TypeError, ValueError):
+            ms = 8000
+        S.setdefault("scans", []).append({"ms": ms, "driver": p.get("driver") or ""})
+        # The drivers treat ms 0 as "stop". A stop must not start another look,
+        # and it drops a look that is already reporting.
+        S["scan_gen"] = S.get("scan_gen", 0) + 1
+        if ms == 0:
+            return {"started": [], "stopped": True}
         started = [d["driver"] for d in models() if running(d["driver"]) and p.get("driver") in (None, "", d["driver"])]
         tspl = "nelko_tspl" in started
         pl70e = {"addr": "AA:BB:CC:00:01:01", "rssi": -53}
+        gen = S["scan_gen"]
 
         def later():
+            def live():
+                return STATE.get("scan_gen") == gen
+            if not live():
+                return
             if tspl:
                 broadcast("printer.found", dict(LATE, name="", model=None))
                 broadcast("printer.found", {"driver": "nelko_tspl", "addr": pl70e["addr"], "name": "", "rssi": pl70e["rssi"],
                                             "model": None, "transport": "classic"})
-            for dev in fake_devices():
+            for dev in list(fake_devices()):
+                if not live():
+                    return
                 if dev["addr"] == LATE["addr"] or dev["driver"] not in started:
                     continue
                 time.sleep(0.05)
+                if not live():
+                    return
                 broadcast("printer.found", dev)
             if tspl:
                 time.sleep(0.8)
+                if not live():
+                    return
                 broadcast("printer.found", {"driver": "nelko_tspl", "addr": pl70e["addr"], "name": "PL70e-BT", "gone": True})
                 STATE["late_named"] = True
                 broadcast("printer.found", dict(LATE))

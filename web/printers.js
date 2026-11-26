@@ -23,9 +23,11 @@ export function bindPrinters({ onChange }) {
     let found = [];
     let editing = null;           // {addr, driver, isNew}
     let scanning = false;
+    let scanGen = 0;
 
     const dlg = new Dialog("printers", {
         initialFocus: () => $("printers-list").querySelector("button") || $("printers-scan"),
+        onClose: () => { if (scanning) stopScan(); },
         onKey: (e) => {
             if (e.key === "s" && !/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && $("printer-edit").hidden) {
                 e.preventDefault();
@@ -98,7 +100,9 @@ export function bindPrinters({ onChange }) {
         $("printers-found-empty").hidden = show.length > 0;
         $("printers-found-empty").textContent = scanning ? "Scanning…" : "Nothing found yet. Scan (s) with the printer switched on.";
         $("printers-live").textContent = hub.hubUp() ? `printer_hub running · ${models().filter((m) => m.live).length} live model(s) · saved in ${printersPath()}` : "printer_hub is not running on the board: printing is off, designing still works.";
-        $("printers-scan").disabled = !hub.hubUp() || scanning;
+        const scanBtn = $("printers-scan");
+        scanBtn.disabled = !hub.hubUp();
+        scanBtn.textContent = scanning ? "Stop" : "Scan";
     }
 
     async function refreshDevices() {
@@ -115,25 +119,57 @@ export function bindPrinters({ onChange }) {
         }
     }
 
+    function scanBody(ms, driver) {
+        return driver ? { ms, driver } : { ms };
+    }
+
+    async function stopScan() {
+        const gen = ++scanGen;
+        const driver = $("printers-family").value;
+        scanning = false;
+        paint();
+        try {
+            await call("printer.scan", scanBody(0, driver));
+        } catch (err) {
+            if (gen !== scanGen) return;
+            showErr(String(err.message || err));
+        }
+    }
+
     async function scan() {
-        if (!hub.hubUp() || scanning) {
+        if (!hub.hubUp()) {
             return;
         }
+        if (scanning) {
+            await stopScan();
+            return;
+        }
+        const gen = ++scanGen;
+        const driver = $("printers-family").value;
         showErr("");
         scanning = true;
         paint();
         // a scan only reaches drivers that run: start the chosen family's first
-        const driver = $("printers-family").value;
         try {
             await hub.ensureDriver(driver);
-            await call("printer.scan", driver ? { ms: 8000, driver } : { ms: 8000 });
+            if (gen !== scanGen) {
+                await call("printer.scan", scanBody(0, driver));
+                return;
+            }
+            await call("printer.scan", scanBody(8000, driver));
+            if (gen !== scanGen) {
+                await call("printer.scan", scanBody(0, driver));
+                return;
+            }
         } catch (err) {
+            if (gen !== scanGen) return;
             showErr(err.module ? `couldn't start the ${err.module} driver: ${err.message}` : String(err.message || err));
             scanning = false;
             paint();
             return;
         }
         setTimeout(async () => {
+            if (gen !== scanGen) return;
             scanning = false;
             await refreshDevices();
             paint();
