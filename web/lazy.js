@@ -54,12 +54,13 @@ export const MODULES = {
     files: ["device", "doc", "dialog"],
     network: ["device", "dialog"],
     templates: ["dialog", "vars", "csv", "doc", "numfield"],
-    print: ["device", "pack", "vars", "image", "templates"],
+    stream: [],
+    print: ["device", "hub", "stream", "pack", "vars", "image", "templates"],
 };
 
 export const BOOT = Object.keys(MODULES).slice(0, Object.keys(MODULES).indexOf("app") + 1);
 /** Prefetch order: what a user opens first comes first. */
-export const LAZY = ["dialog", "printers", "media", "pack", "cal", "vars", "csv", "templates", "image", "print", "files",
+export const LAZY = ["dialog", "printers", "media", "pack", "cal", "vars", "csv", "templates", "image", "stream", "print", "files",
     "network", "qrcodegen", "qr", "barcode"];
 
 export const RETRY_MS = [300, 1000, 3000];

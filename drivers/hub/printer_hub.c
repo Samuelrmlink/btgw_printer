@@ -3,7 +3,10 @@
  * printer_driver.h). A print job is a bitmap file the web app wrote; the hub
  * checks it, reads it in chunks of whole rows (LittleFS at once, the card
  * through callbacks) and feeds the rows to the driver, which encodes them
- * and owns the link. docs/architecture.md has the op and event shapes. */
+ * and owns the link. Or, where no file fits (the ESP images), the job is
+ * streamed: printer.print {source:"stream"}, then printer.data ops put the
+ * bitmap into the same chunk buffer, each reply saying how much room is
+ * left. docs/architecture.md has the op and event shapes. */
 #include "pex.h"
 #include "core/prn_core.h"
 
@@ -16,6 +19,8 @@
 #define DONE_TIMEOUT_MS 120000u
 #define PROGRESS_MS 250u
 #define BEGIN_WAIT_MS 5000u    /* JOB_BEGIN answering PEX_EAGAIN: ask again for this long */
+#define STREAM_CHUNK 640       /* bytes per printer.data: 856 base64 chars, inside the ~960 B op params */
+#define STREAM_IDLE_MS 15000u  /* a streamed job whose data stops coming for this long fails */
 
 typedef struct {
     char id[24];
@@ -46,6 +51,9 @@ static struct {
     prn_job_t job;
     char path[132];
     int sd, fd, pending, native;
+    int stream;              /* the bitmap comes by printer.data, not from a file */
+    uint32_t in;             /* streamed bytes received */
+    uint32_t t_data;         /* last printer.data */
     uint8_t buf[CHUNK];
     uint32_t buf_len, buf_off;
     uint32_t rows_read;      /* rows read in this pass (or the scan) */
@@ -323,15 +331,25 @@ static void begin_feed(void) {
     J.native = rc == 1;
     J.total = J.job.rows_total * J.job.row_bytes * (J.native ? 1u : J.job.copies);
     J.st = J_FEED;
-    rewind_pass();
+    if (J.stream) {
+        J.rows_fed = 0;          /* the buffer may already hold rows: keep them */
+    } else {
+        rewind_pass();
+    }
     emit_job("sending", NULL);
 }
 
 static void step_job(void) {
     uint32_t now = pex_ms();
     if (J.st == J_IDLE || J.pending) { return; }
+    if (J.stream && J.st != J_WAIT && J.in < (uint32_t)J.job.row_bytes * J.job.rows_total &&
+        now - J.t_data > STREAM_IDLE_MS) {
+        if (J.st == J_FEED) { dcall(J.d, PRN_DRV_CANCEL, 0, 0, 0); }   /* the driver has begun: free it */
+        job_end(PRN_JOB_FAILED, "the job's data stopped coming");
+        return;
+    }
     if (J.st == J_SCAN) {
-        if (J.rows_read < J.job.rows_total && J.job.all_black) { read_next(); return; }
+        if (!J.stream && J.rows_read < J.job.rows_total && J.job.all_black) { read_next(); return; }
         begin_feed();
         return;
     }
@@ -341,8 +359,14 @@ static void step_job(void) {
     }
     /* J_FEED: as much as the driver takes, for a few ms of this pass */
     for (int guard = 0; guard < 64 && J.st == J_FEED && !J.pending; guard++) {
-        if (J.buf_off >= J.buf_len) {
-            if (read_next()) { continue; }
+        uint32_t avail = J.buf_len - J.buf_off;
+        if (J.stream) { avail -= avail % J.job.row_bytes; }   /* whole rows only */
+        if (!avail) {
+            if (J.stream) {
+                if (J.rows_fed < J.job.rows_total) { break; }   /* waiting for printer.data */
+            } else if (read_next()) {
+                continue;
+            }
             int erc = dcall(J.d, PRN_DRV_JOB_END, J.job.copy, 0, 0);
             if (J.st != J_FEED) { return; }
             if (erc < 0) {
@@ -362,7 +386,10 @@ static void step_job(void) {
             rewind_pass();
             continue;
         }
-        int rc = dcall(J.d, PRN_DRV_JOB_FEED, P(J.buf + J.buf_off), J.buf_len - J.buf_off, 0);
+        if (J.stream && J.job.all_black) {
+            prn_punch_rows(J.buf + J.buf_off, J.rows_fed, avail / J.job.row_bytes, J.job.row_bytes, J.job.black_bit);
+        }
+        int rc = dcall(J.d, PRN_DRV_JOB_FEED, P(J.buf + J.buf_off), avail, 0);
         if (rc == PEX_EBUSY || rc == 0) { break; }
         if (rc < 0) { job_end(PRN_JOB_FAILED, rc == PEX_ESTATE ? "link lost" : "driver error"); return; }
         if ((uint32_t)rc % J.job.row_bytes) { job_end(PRN_JOB_FAILED, "driver took a partial row"); return; }
@@ -466,7 +493,9 @@ static int op_drivers(void *arg, const char *params, char *reply, size_t cap) {
         out_s(&o, s_scratch);
         first = 0;
     }
-    out_s(&o, "]}");
+    char lim[64];
+    pex_snprintf(lim, sizeof lim, "],\"stream\":{\"chunk\":%d,\"room\":%d}}", STREAM_CHUNK, CHUNK);
+    out_s(&o, lim);
     return o.bad ? err(reply, cap, PEX_ENOMEM, "reply too large") : (int)o.n;
 }
 
@@ -609,9 +638,14 @@ static int op_print(void *arg, const char *params, char *reply, size_t cap) {
     model_t *m = model_of(d, j->model);
     if (!m) { return err(reply, cap, PEX_EINVAL, "unknown model"); }
     pex_snprintf(j->model, sizeof j->model, "%s", m->id);
-    char path[128];
-    if (!pex_json_str(params, "path", path, sizeof path)) { return err(reply, cap, PEX_EINVAL, "path missing"); }
-    if (strncmp(path, "lfs:", 4) == 0 || strncmp(path, "sd:", 3) == 0) {
+    char path[128], src[12] = "";
+    pex_json_str(params, "source", src, sizeof src);
+    J.stream = strcmp(src, "stream") == 0;
+    if (J.stream) {
+        J.path[0] = 0;
+    } else if (!pex_json_str(params, "path", path, sizeof path)) {
+        return err(reply, cap, PEX_EINVAL, "path missing");
+    } else if (strncmp(path, "lfs:", 4) == 0 || strncmp(path, "sd:", 3) == 0) {
         pex_snprintf(J.path, sizeof J.path, "%s", path);
     } else if (strncmp(path, "sd/", 3) == 0) {
         pex_snprintf(J.path, sizeof J.path, "sd:/%s", path + 3);
@@ -648,7 +682,13 @@ static int op_print(void *arg, const char *params, char *reply, size_t cap) {
     if (opt && olen < sizeof j->options) { memcpy(j->options, opt, olen); j->options[olen] = 0; }
     else { pex_snprintf(j->options, sizeof j->options, "{}"); }
 
-    if (!J.sd) {
+    if (J.stream) {
+        /* no file to scan: the app says whether the bitmap is all black */
+        int ab = 0;
+        pex_json_bool(params, "all_black", &ab);
+        j->all_black = (uint8_t)(ab != 0);
+        if (j->copies != 1) { return err(reply, cap, PEX_EINVAL, "a streamed job prints one copy: send copies as jobs"); }
+    } else if (!J.sd) {
         pex_fs_entry_t e;
         if (pex_fs_stat(J.path, &e, NULL, NULL) != PEX_OK) { return err(reply, cap, PEX_ENOENT, "no such file"); }
         if (e.size != (uint32_t)j->row_bytes * j->rows_total) { return err(reply, cap, PEX_EINVAL, "file size != rows * row bytes"); }
@@ -665,8 +705,58 @@ static int op_print(void *arg, const char *params, char *reply, size_t cap) {
     J.st = J_SCAN;
     J.t_start = J.t_progress = pex_ms();
     if (J.sd && J.fd < 0) { J.pending = 1; }
+    J.t_data = J.t_start;
     emit_job("queued", NULL);
+    if (J.stream) {
+        return pex_snprintf(reply, cap, "{\"job\":%u,\"chunk\":%d,\"room\":%d}", (unsigned)J.id, STREAM_CHUNK, CHUNK);
+    }
     return pex_snprintf(reply, cap, "{\"job\":%u}", (unsigned)J.id);
+}
+
+/* {job, off, b64}: the next bytes of a streamed job. off is where they start
+ * in the bitmap; a chunk sent again (off before what was taken) is answered
+ * without taking it. taken 0 means no room yet: send it again later. */
+static int op_data(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    int id = jint(params, "job", 0);
+    if (J.st == J_IDLE || !J.stream || (uint32_t)id != J.id) { return err(reply, cap, PEX_ENOENT, "no such streamed job"); }
+    int64_t off = -1;
+    size_t bl = 0;
+    const char *b = pex_json_find(params, "b64", &bl);
+    if (!pex_json_int(params, "off", &off) || off < 0 || !b || bl < 2 || b[0] != '"') {
+        return err(reply, cap, PEX_EINVAL, "need job, off and b64");
+    }
+    b++;
+    bl -= 2;
+    int n = prn_b64_len(b, bl);
+    uint32_t total = (uint32_t)J.job.row_bytes * J.job.rows_total;
+    if (n < 0 || n > STREAM_CHUNK) { return err(reply, cap, PEX_EINVAL, "bad chunk"); }
+    if ((uint64_t)off > J.in) { return err(reply, cap, PEX_EINVAL, "gap in the data"); }
+    if ((uint64_t)off + (uint32_t)n > total) { return err(reply, cap, PEX_EINVAL, "more data than rows * row bytes"); }
+    J.t_data = pex_ms();
+    uint32_t taken = 0;
+    if ((uint64_t)off + (uint32_t)n <= J.in) {
+        /* sent again: already taken */
+    } else if ((uint64_t)off < J.in) {
+        return err(reply, cap, PEX_EINVAL, "chunk overlaps the data taken");
+    } else {
+        if (J.buf_off) {
+            memmove(J.buf, J.buf + J.buf_off, J.buf_len - J.buf_off);
+            J.buf_len -= J.buf_off;
+            J.buf_off = 0;
+        }
+        if ((uint32_t)n <= CHUNK - J.buf_len) {
+            if (prn_b64_decode(b, bl, J.buf + J.buf_len, CHUNK - J.buf_len) != n) {
+                return err(reply, cap, PEX_EINVAL, "bad base64");
+            }
+            J.buf_len += (uint32_t)n;
+            J.in += (uint32_t)n;
+            taken = (uint32_t)n;
+            if (J.st == J_FEED) { pex_sched_post(kick_task, NULL); }
+        }
+    }
+    return pex_snprintf(reply, cap, "{\"taken\":%u,\"next\":%u,\"room\":%u}", (unsigned)taken, (unsigned)J.in,
+                        (unsigned)(CHUNK - (J.buf_len - J.buf_off)));
 }
 
 static int op_cancel(void *arg, const char *params, char *reply, size_t cap) {
@@ -684,6 +774,7 @@ static PEX_PTR_TABLE struct { const char *name; pex_op_fn fn; } OPS[] = {
     { "printer.devices", op_devices },     { "printer.connect", op_connect },
     { "printer.disconnect", op_disconnect }, { "printer.status", op_status },
     { "printer.print", op_print },         { "printer.cancel", op_cancel },
+    { "printer.data", op_data },
 };
 
 int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {

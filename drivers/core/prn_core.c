@@ -139,3 +139,35 @@ int prn_json_raw(const char *json, const char *path, char *out, size_t cap) {
     out[n] = 0;
     return (int)n;
 }
+
+static int b64v(char c) {
+    if (c >= 'A' && c <= 'Z') { return c - 'A'; }
+    if (c >= 'a' && c <= 'z') { return c - 'a' + 26; }
+    if (c >= '0' && c <= '9') { return c - '0' + 52; }
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+int prn_b64_len(const char *s, size_t n) {
+    while (n && s[n - 1] == '=') { n--; }
+    if (n % 4 == 1) { return -1; }
+    return (int)(n / 4 * 3 + (n % 4 ? n % 4 - 1 : 0));
+}
+
+int prn_b64_decode(const char *s, size_t n, uint8_t *out, size_t cap) {
+    int len = prn_b64_len(s, n);
+    if (len < 0 || (size_t)len > cap) { return -1; }
+    while (n && s[n - 1] == '=') { n--; }
+    uint32_t acc = 0;
+    int bits = 0, k = 0;
+    for (size_t i = 0; i < n; i++) {
+        int v = b64v(s[i]);
+        if (v < 0) { return -1; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[k++] = (uint8_t)(acc >> bits);
+        }
+    }
+    return k;
+}

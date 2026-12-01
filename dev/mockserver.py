@@ -109,6 +109,8 @@ def reset_state():
             "print_error": None,   # {"code","message"}: the next printer.print answers that error
             "job_hang": False,     # printer.print takes the job, then the hub drops it without a word
             "job_ms": 30,
+            "stream": False,       # the hub takes streamed jobs (printer.data), as on the ESP images
+            "stream_busy": 0,      # every n-th printer.data answers taken 0 (no room), to exercise the retry
             "wifi": {"mode": "sta", "want": "auto", "ssid": "BenchNet", "ip": "10.0.0.23", "ap": False, "ap_ssid": "BTGW-Printer",
                      "ap_psk": "printer123", "ap_clients": 0, "error": ""},
             "known": [{"ssid": "BenchNet", "psk": "secret", "current": True}],
@@ -198,9 +200,11 @@ def test_op(name, p):
     if name == "test.pex_ops":
         return {"ops": S["pex_ops"]}
     if name == "test.set":
-        for k in ("fail_next", "job_ms", "print_error", "job_hang"):
+        for k in ("fail_next", "job_ms", "print_error", "job_hang", "stream", "stream_busy"):
             if k in p:
                 S[k] = p[k]
+        if "sd" in p:
+            S["sd"] = {} if p["sd"] else None
         if "hub" in p:
             OPTS["hub"] = bool(p["hub"])
             S["pex"][HUB] = "running" if p["hub"] else "absent"
@@ -266,7 +270,35 @@ def pex_op(name, p):
 def printer_op(name, p):
     S = STATE
     if name == "printer.drivers":
-        return {"drivers": drivers_caps()}
+        r = {"drivers": drivers_caps()}
+        if S["stream"]:
+            r["stream"] = {"chunk": STREAM_CHUNK, "room": 2048}
+        return r
+    if name == "printer.data":
+        rec = next((j for j in S["jobs"] if j["job"] == p.get("job") and j.get("stream")
+                    and j["state"] in ("queued", "sending")), None)
+        if not rec:
+            raise ApiError("no such job", "no such streamed job")
+        buf, off = STREAMS[rec["job"]], int(p.get("off", -1))
+        try:
+            chunk = base64.b64decode(p.get("b64", ""), validate=True)
+        except Exception:
+            raise ApiError("invalid argument", "bad base64")
+        if off < 0 or off > len(buf) or len(chunk) > STREAM_CHUNK or off + len(chunk) > rec["bytes"]:
+            raise ApiError("invalid argument", "bad chunk")
+        rec["data_ops"] = rec.get("data_ops", 0) + 1
+        if off + len(chunk) <= len(buf):
+            return {"taken": 0, "next": len(buf), "room": 2048}
+        if S["stream_busy"] and rec["data_ops"] % S["stream_busy"] == 0:
+            rec["waits"] = rec.get("waits", 0) + 1
+            return {"taken": 0, "next": len(buf), "room": 0}
+        buf += chunk[len(buf) - off:]
+        if len(buf) == rec["bytes"]:
+            data = bytes(buf)
+            rec["sha256"] = hashlib.sha256(data).hexdigest()
+            rec["b64"] = base64.b64encode(data).decode() if len(data) <= 200000 else None
+            run_job(rec, data)
+        return {"taken": len(chunk), "next": len(buf), "room": 2048}
     if name == "printer.scan":
         try:
             ms = int(p.get("ms", 8000))
@@ -354,6 +386,19 @@ def printer_op(name, p):
             e, S["print_error"] = S["print_error"], None
             raise ApiError(e.get("code", "error"), e.get("message", "failed"))
         w, rows = int(p.get("width_dots", 0)), int(p.get("rows", 0))
+        if p.get("source") == "stream":
+            if not S["stream"]:
+                raise ApiError("invalid argument", "path missing")
+            if int(p.get("copies", 1)) != 1:
+                raise ApiError("invalid argument", "a streamed job prints one copy: send copies as jobs")
+            jid = S["next_job"]
+            S["next_job"] += 1
+            rec = {"job": jid, "params": p, "bytes": (w + 7) // 8 * rows, "stream": True, "state": "queued",
+                   "sha256": None, "b64": None}
+            STREAMS[jid] = bytearray()
+            S["jobs"].append(rec)
+            broadcast("printer.job", {"job": jid, "state": "queued", "copy": 0, "copies": 1, "sent": 0, "total": rec["bytes"]})
+            return {"job": jid, "chunk": STREAM_CHUNK, "room": 2048}
         data = fs_get(p.get("path", ""))
         if data is None:
             raise ApiError("bad_request", "no such job file: %s" % p.get("path"))
@@ -365,36 +410,47 @@ def printer_op(name, p):
         rec = {"job": jid, "params": p, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                "b64": base64.b64encode(data).decode() if len(data) <= 200000 else None, "state": "queued"}
         S["jobs"].append(rec)
-        fail = S["fail_next"]
-        S["fail_next"] = None
-        copies = max(1, int(p.get("copies", 1)))
         if S["job_hang"]:
             rec["dropped"] = True   # queued, then gone: no printer.job, not in printer.status
             return {"job": jid}
-
-        def run():
-            total = len(data)
-            steps = 4
-            for c in range(copies):
-                for i in range(1, steps + 1):
-                    time.sleep(S["job_ms"] / 1000.0)
-                    if jid in S["cancel"] or None in S["cancel"]:
-                        S["cancel"].discard(None)
-                        rec["state"] = "cancelled"
-                        broadcast("printer.job", {"job": jid, "state": "cancelled", "copy": c, "copies": copies, "sent": 0, "total": total})
-                        return
-                    if fail and i == 2:
-                        rec["state"] = "failed"
-                        broadcast("printer.job", {"job": jid, "state": "failed", "message": fail, "copy": c, "copies": copies, "sent": 0, "total": total})
-                        return
-                    broadcast("printer.job", {"job": jid, "state": "sending", "copy": c, "copies": copies,
-                                              "sent": total * i // steps, "total": total})
-            rec["state"] = "done"
-            broadcast("printer.job", {"job": jid, "state": "done", "copy": copies - 1, "copies": copies, "sent": total, "total": total})
-        broadcast("printer.job", {"job": jid, "state": "queued", "copy": 0, "copies": copies, "sent": 0, "total": len(data)})
-        threading.Thread(target=run, daemon=True).start()
+        broadcast("printer.job", {"job": jid, "state": "queued", "copy": 0, "copies": max(1, int(p.get("copies", 1))),
+                                  "sent": 0, "total": len(data)})
+        run_job(rec, data)
         return {"job": jid}
     raise ApiError("unknown_op", name)
+
+
+STREAM_CHUNK = 640
+STREAMS = {}   # job id -> the bytes a streamed job has had so far (kept out of test.jobs' JSON)
+
+
+def run_job(rec, data):
+    """The hub sending a job's rows to the printer: printer.job events, then done (or failed / cancelled)."""
+    S = STATE
+    jid, p = rec["job"], rec["params"]
+    fail = S["fail_next"]
+    S["fail_next"] = None
+    copies = max(1, int(p.get("copies", 1)))
+    def run():
+        total = len(data)
+        steps = 4
+        for c in range(copies):
+            for i in range(1, steps + 1):
+                time.sleep(S["job_ms"] / 1000.0)
+                if jid in S["cancel"] or None in S["cancel"]:
+                    S["cancel"].discard(None)
+                    rec["state"] = "cancelled"
+                    broadcast("printer.job", {"job": jid, "state": "cancelled", "copy": c, "copies": copies, "sent": 0, "total": total})
+                    return
+                if fail and i == 2:
+                    rec["state"] = "failed"
+                    broadcast("printer.job", {"job": jid, "state": "failed", "message": fail, "copy": c, "copies": copies, "sent": 0, "total": total})
+                    return
+                broadcast("printer.job", {"job": jid, "state": "sending", "copy": c, "copies": copies,
+                                          "sent": total * i // steps, "total": total})
+        rec["state"] = "done"
+        broadcast("printer.job", {"job": jid, "state": "done", "copy": copies - 1, "copies": copies, "sent": total, "total": total})
+    threading.Thread(target=run, daemon=True).start()
 
 
 def ws_send(sock, text):

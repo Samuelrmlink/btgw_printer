@@ -211,7 +211,7 @@ static void t_unload_driver_mid_job(void) {
     fh_run(20);
     CHECK(wait_ev("printer.job", "\"cancelled\"", "driver stopped", 100));
     CHECK(fh_op("printer.drivers", "{}", R, sizeof R) > 0);
-    CHECK_STR(R, "{\"drivers\":[]}");
+    CHECK_STR(R, "{\"drivers\":[],\"stream\":{\"chunk\":640,\"room\":2048}}");
     CHECK_EQ(fh_fs_open_count(), 0);
     /* the hub goes and comes back: the driver registers again by itself */
     fh_unload(hub);
@@ -249,6 +249,157 @@ static void t_autoconnect(void) {
     }
 }
 
+
+/* ---- streamed jobs: printer.print {source:"stream"} + printer.data ---- */
+static size_t b64enc(const uint8_t *p, size_t n, char *out) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t k = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        out[k++] = T[v >> 18 & 63];
+        out[k++] = T[v >> 12 & 63];
+        out[k++] = i + 1 < n ? T[v >> 6 & 63] : '=';
+        out[k++] = i + 2 < n ? T[v & 63] : '=';
+    }
+    out[k] = 0;
+    return k;
+}
+
+static const char *SJOB = "{\"driver\":\"printer_virtual\",\"addr\":\"00:00:00:00:5E:01\",\"model\":\"virtual\","
+                          "\"source\":\"stream\",\"width_dots\":832,\"rows\":%d,\"origin\":[0,0],"
+                          "\"media\":{\"w_mm\":101.6,\"h_mm\":152.4,\"gap_mm\":3},\"copies\":%d,\"all_black\":%s,"
+                          "\"options\":{\"rate\":%d}}";
+
+/* printer.data of src[off, off+n): the taken count, or the op's error */
+static int send_data(int job, const uint8_t *src, uint32_t off, uint32_t n) {
+    char b[900], p[1000];
+    b64enc(src + off, n, b);
+    snprintf(p, sizeof p, "{\"job\":%d,\"off\":%u,\"b64\":\"%s\"}", job, (unsigned)off, b);
+    CHECK(strlen(p) < 960);   /* the parent's op params limit */
+    int rc = fh_op("printer.data", p, R, sizeof R);
+    if (rc < 0) { return rc; }
+    const char *t = strstr(R, "\"taken\":");
+    return t ? atoi(t + 8) : -100;
+}
+
+/* the whole bitmap, as the web app sends it: a chunk at a time, again when
+ * there was no room */
+static int stream_all(int job, const uint8_t *src, uint32_t total, int *waits) {
+    uint32_t off = 0;
+    while (off < total) {
+        uint32_t n = total - off < 640 ? total - off : 640;
+        int t = send_data(job, src, off, n);
+        if (t < 0) { return t; }
+        if (t == 0) { (*waits)++; fh_run(10); continue; }
+        off += (uint32_t)t;
+        fh_run(1);
+    }
+    return 0;
+}
+
+static int job_of(const char *reply) {
+    const char *j = strstr(reply, "\"job\":");
+    return j ? atoi(j + 6) : -1;
+}
+
+static uint8_t *bitmap(int wb, int rows, int black) {
+    uint8_t *b = malloc((size_t)wb * rows);
+    for (size_t i = 0; i < (size_t)wb * rows; i++) { b[i] = black ? 0x00 : (uint8_t)(i * 37u + 11u); }
+    return b;
+}
+
+static void t_stream(void) {
+    setup();
+    connect_virtual();
+    CHECK(fh_op("printer.drivers", "{}", R, sizeof R) > 0);
+    CHECK_HAS(R, "\"stream\":{\"chunk\":640,\"room\":2048}}");
+    int rows = 1218;
+    uint32_t total = 104u * (uint32_t)rows;
+    uint8_t *src = bitmap(104, rows, 0);
+    char p[700];
+    snprintf(p, sizeof p, SJOB, rows, 1, "false", 2048);
+    CHECK(fh_op("printer.print", p, R, sizeof R) > 0);
+    CHECK_HAS(R, ",\"chunk\":640,\"room\":2048}");
+    int job = job_of(R), waits = 0;
+    CHECK_EQ(stream_all(job, src, total, &waits), 0);
+    CHECK(waits > 0);   /* the driver is slower than the app: back-pressure ran */
+    CHECK(wait_ev("printer.job", "\"done\"", NULL, 5000));
+    size_t n;
+    const uint8_t *got = fh_fs_get("lfs:/printer/var/virtual.bin", &n);
+    CHECK(got && n == total && memcmp(got, src, total) == 0);
+    CHECK_HAS(fh_event_last("printer.job"), "\"sent\":126672");
+    CHECK_EQ(fh_fs_open_count(), 0);
+    free(src);
+}
+
+static void t_stream_rules(void) {
+    setup();
+    connect_virtual();
+    uint8_t *src = bitmap(104, 40, 0);
+    char p[700];
+    snprintf(p, sizeof p, SJOB, 40, 2, "false", 4096);
+    CHECK_EQ(fh_op("printer.print", p, R, sizeof R), PEX_EINVAL);
+    CHECK_HAS(R, "one copy");
+    snprintf(p, sizeof p, SJOB, 1, 1, "false", 4096);         /* one row: 104 bytes */
+    CHECK(fh_op("printer.print", p, R, sizeof R) > 0);
+    int job = job_of(R);
+    CHECK_EQ(send_data(job, src, 0, 105), PEX_EINVAL);       /* more than rows * row bytes */
+    CHECK_HAS(R, "more data");
+    CHECK(fh_op("printer.cancel", "{}", R, sizeof R) > 0);
+    snprintf(p, sizeof p, SJOB, 40, 1, "false", 4096);
+    CHECK(fh_op("printer.print", p, R, sizeof R) > 0);
+    job = job_of(R);
+    CHECK_EQ(send_data(job + 1, src, 0, 100), PEX_ENOENT);  /* not this job */
+    CHECK_EQ(send_data(job, src, 100, 100), PEX_EINVAL);    /* a gap */
+    CHECK_HAS(R, "gap");
+    CHECK_EQ(send_data(job, src, 0, 100), 100);
+    CHECK_EQ(send_data(job, src, 0, 100), 0);               /* sent again: not taken twice */
+    CHECK_HAS(R, "\"next\":100");
+    CHECK_EQ(send_data(job, src, 50, 100), PEX_EINVAL);     /* overlapping */
+    char q[100];
+    snprintf(q, sizeof q, "{\"job\":%d,\"off\":100,\"b64\":\"!!!!\"}", job);
+    CHECK_EQ(fh_op("printer.data", q, R, sizeof R), PEX_EINVAL);
+    snprintf(q, sizeof q, "{\"job\":%d,\"off\":100}", job);
+    CHECK_EQ(fh_op("printer.data", q, R, sizeof R), PEX_EINVAL);
+    CHECK_EQ(send_data(job, src, 100, 640), 640);
+    /* the app goes away: the job fails, nothing hangs */
+    CHECK(wait_ev("printer.job", "\"failed\"", "stopped coming", 20000));
+    CHECK(fh_op("printer.status", "{}", R, sizeof R) > 0);
+    CHECK_HAS(R, "\"job\":null");
+    /* a file job still works after a streamed one */
+    put_bitmap("lfs:/printer/var/job.bin", 104, 1218, 0);
+    snprintf(p, sizeof p, JOB, 1, 4096);
+    CHECK(fh_op("printer.print", p, R, sizeof R) > 0);
+    CHECK(wait_ev("printer.job", "\"done\"", NULL, 5000));
+    free(src);
+}
+
+static void t_stream_all_black_and_cancel(void) {
+    setup();
+    connect_virtual();
+    uint8_t *src = bitmap(104, 240, 1);
+    char p[700];
+    snprintf(p, sizeof p, SJOB, 240, 1, "true", 4096);
+    CHECK(fh_op("printer.print", p, R, sizeof R) > 0);
+    int job = job_of(R), waits = 0;
+    CHECK_EQ(stream_all(job, src, 104u * 240u, &waits), 0);
+    CHECK(wait_ev("printer.job", "\"done\"", NULL, 3000));
+    size_t n;
+    const uint8_t *got = fh_fs_get("lfs:/printer/var/virtual.bin", &n);
+    CHECK(got && n == 104u * 240u);
+    for (int y = 0; got && n == 104u * 240u && y < 240; y++) { CHECK_EQ(got[y * 104], (y % 16) ? 0x00 : 0x80); }
+    /* cancel mid-stream */
+    snprintf(p, sizeof p, SJOB, 240, 1, "false", 64);
+    CHECK(fh_op("printer.print", p, R, sizeof R) > 0);
+    job = job_of(R);
+    CHECK_EQ(send_data(job, src, 0, 640), 640);
+    fh_run(50);
+    CHECK(fh_op("printer.cancel", "{}", R, sizeof R) > 0);
+    CHECK_HAS(fh_event_last("printer.job"), "\"cancelled\"");
+    CHECK_EQ(send_data(job, src, 640, 640), PEX_ENOENT);
+    free(src);
+}
+
 static void t_helpers(void) {
     uint8_t a[6];
     char s[18];
@@ -263,6 +414,17 @@ static void t_helpers(void) {
     CHECK_EQ(prn_backoff_ms(9, 8000, 60000), 60000);
     CHECK_EQ(prn_mm100_to_dots(5000, 203), 400);
     CHECK_EQ(prn_mm100_to_dots(-125, 203), -10);
+    uint8_t d[16];
+    CHECK_EQ(prn_b64_len("TWFu", 4), 3);
+    CHECK_EQ(prn_b64_len("TWE=", 4), 2);
+    CHECK_EQ(prn_b64_len("TQ==", 4), 1);
+    CHECK_EQ(prn_b64_len("TQ", 2), 1);
+    CHECK_EQ(prn_b64_len("T", 1), -1);
+    CHECK_EQ(prn_b64_decode("TWFuAP8=", 8, d, sizeof d), 5);
+    CHECK(memcmp(d, "Man\x00\xff", 5) == 0);
+    CHECK_EQ(prn_b64_decode("TWFu", 4, d, 2), -1);           /* no room */
+    CHECK_EQ(prn_b64_decode("TW-u", 4, d, sizeof d), -1);    /* not base64 */
+    CHECK_EQ(prn_b64_decode("", 0, d, sizeof d), 0);
 }
 
 int main(void) {
@@ -275,6 +437,9 @@ int main(void) {
     RUN(t_cancel_and_failure);
     RUN(t_unload_driver_mid_job);
     RUN(t_autoconnect);
+    RUN(t_stream);
+    RUN(t_stream_rules);
+    RUN(t_stream_all_black_and_cancel);
     RUN(t_helpers);
     T_DONE();
 }

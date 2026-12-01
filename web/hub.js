@@ -62,16 +62,25 @@ export function isUp(addr) {
     return st === "connected" || st === "printing" || st === "idle";
 }
 
+let stream = null;   // the hub's {chunk, room} for streamed jobs, or null (an older hub)
+
 export async function refreshDrivers() {
     try {
         const r = await call("printer.drivers");
         setLiveDrivers(r.drivers || []);
+        stream = r.stream && r.stream.chunk > 0 ? r.stream : null;
         up = true;
     } catch {
         setLiveDrivers(null);
+        stream = null;
         up = false;
     }
     return up;
+}
+
+/** {chunk, room} when printer_hub takes streamed jobs (printer.data), else null. */
+export function hubStream() {
+    return stream;
 }
 
 export async function refreshStatus() {

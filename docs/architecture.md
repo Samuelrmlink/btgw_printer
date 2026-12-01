@@ -62,13 +62,14 @@ must stay under ~960 bytes and replies under ~2.8 KB (parent limits).
 
 | Op | Params | Reply |
 |---|---|---|
-| `printer.drivers` | – | `{"drivers":[<caps JSON per driver>]}` |
+| `printer.drivers` | – | `{"drivers":[<caps JSON per driver>],"stream":{"chunk":640,"room":2048}}` (`stream`: the hub takes streamed jobs) |
 | `printer.scan` | `{"ms":8000, "driver"?}` | `{"started":[driver,...]}`; results arrive as `printer.found` |
 | `printer.devices` | `{"driver"?}` | `{"devices":[{"driver","addr","name","rssi","model","transport"}]}` |
 | `printer.connect` | `{"driver","addr","config"?:{...}}` | `{"pending":true}` |
 | `printer.disconnect` | `{"driver"?,"addr"?}` | `{"ok":true}` |
 | `printer.status` | `{"driver"?,"addr"?}` | `{"printers":[{"driver","addr","model","state","why"?,"battery"?,"charging"?,"paper"?,"lid"?,"busy"?,"printer"?,"media"?:{"type","w_mm","h_mm"},"dpi"?,"fw"?}],"job":{"job","state","driver","copy","copies","sent","total"}|null}` |
 | `printer.print` | see below | `{"job":id}` or error `busy` / `not_connected` / `bad_request` |
+| `printer.data` | `{"job","off","b64"}` | `{"taken","next","room"}`: the next bytes of a streamed job (below) |
 | `printer.cancel` | `{"job"?}` | `{"ok":true}` |
 
 `printer.print` params:
@@ -96,6 +97,16 @@ The hub reads the file once to see whether it is all black (and if so clears
 the first dot of every 16th row, the old firmware's head protection), then
 streams it in chunks of whole rows. It feeds the rows once when the driver
 prints copies itself (TSPL `PRINT n`), else once per copy.
+
+### Streamed jobs
+
+Where no job file fits, the bitmap goes over the websocket instead. The ESP32-C5/C6 images have no card, and their LittleFS has no room for a 4×6 label (about 124 KB), nor does the C6's 72 KB pool. The web app streams when the board has no card and `printer.drivers` lists `stream` (`web/print.js`, `web/stream.js`). With a card, a job is still a file.
+
+- `printer.print` takes `"source":"stream"` in place of `path`, plus `"all_black"`, which the app works out from the bitmap: there is no file for the hub to scan for its head protection. The reply adds the hub's limits: `{"job","chunk":640,"room":2048}`.
+- A streamed job prints one copy. The app sends each copy as its own job.
+- `printer.data {job, off, b64}` gives the next bytes: `off` is where they start in the bitmap, and a chunk is at most `chunk` bytes. 640 bytes is 856 base64 characters, which keeps the op under the parent's ~960-byte params limit. The bytes go into the hub's 2 KB chunk buffer, the one a file job reads into, so streaming costs no extra RAM. The hub feeds the driver whole rows from it.
+- The reply's `taken` is 0 when there is no room yet; the app sends the same chunk again after 40 ms. A chunk the hub already has (`off` + its length ≤ `next`) is answered with `taken` 0 and isn't taken twice. A gap, an overlap, more bytes than `rows × row bytes`, or bad base64 is an error.
+- The app keeps one `printer.data` in flight. When no data comes for 15 s, the hub cancels the job in the driver and fails it ("the job's data stopped coming"), so a closed page can't hold the printer.
 
 **Calibration and layout live in the web app.** The arithmetic the old PM220
 firmware did (`job.c`) is `drivers/test/ref/layout.c`, checked against the old

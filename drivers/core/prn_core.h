@@ -37,6 +37,12 @@ int prn_rows_all_black(const uint8_t *rows, size_t n, int black_bit);
  * first dot of every 16th row. row0 is the index of rows[0] in the bitmap. */
 void prn_punch_rows(uint8_t *rows, uint32_t row0, uint32_t nrows, uint16_t row_bytes, int black_bit);
 
+/* Standard base64 (with or without '=' padding) -> bytes. Returns the byte
+ * count, or -1 on a bad character, a bad length, or more than cap bytes. */
+int prn_b64_decode(const char *s, size_t n, uint8_t *out, size_t cap);
+/* The bytes n base64 characters decode to (padding counted off), or -1. */
+int prn_b64_len(const char *s, size_t n);
+
 /* "AA:BB:.." <-> bytes */
 int prn_addr_parse(const char *s, uint8_t *a);
 void prn_addr_fmt(const uint8_t *a, char *out);   /* 18 bytes */

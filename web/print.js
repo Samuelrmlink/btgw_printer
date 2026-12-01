@@ -3,10 +3,16 @@
  * The browser renders and packs (pack.js); the bitmap goes to the board as a
  * file because op params are capped near 960 bytes; printer_hub streams that
  * file to the driver and reports printer.job events (docs/architecture.md).
+ * Where there is no card and the hub can take it (the ESP images, whose
+ * flash has no room for a 4x6 label), the bitmap is streamed instead: one
+ * printer.print {source:"stream"} per copy, then printer.data chunks, one at
+ * a time, each sent again after a short wait when the hub has no room.
  * Labels whose content differs (counters, {{n}}) are one job each; identical
  * labels are one job with copies. */
 
 import { call, on, sdAvailable, writeFile } from "./device.js";
+import { hubStream } from "./hub.js";
+import { allBlack, streamJob } from "./stream.js";
 import { buildJobBitmap } from "./pack.js";
 import { effectiveDefs, fillObjects, resolveValues, advanceCounters } from "./vars.js";
 import { whenImagesReady } from "./image.js";
@@ -154,6 +160,14 @@ export function bindPrint(ctx) {
 
     async function sendOne(job, copies, label, frac0, fracSpan) {
         const cur = ctx.current();
+        const st = hubStream();
+        if (st && !sdAvailable()) {
+            for (let c = 0; c < copies; c++) {
+                await streamOne(cur, job, st, `${label}${copies > 1 ? ` · copy ${c + 1}/${copies}` : ""}`,
+                    frac0 + (fracSpan * c) / copies, fracSpan / copies);
+            }
+            return;
+        }
         const path = jobPath();
         await writeFile(path, job.bytes);
         if (running && running.cancelled) {
@@ -166,6 +180,49 @@ export function bindPrint(ctx) {
             const f = d.total ? d.sent / d.total : 0;
             bar(`${label} · ${d.state}${d.copies > 1 ? ` · copy ${(d.copy || 0) + 1}/${d.copies}` : ""}`, frac0 + fracSpan * f);
         });
+    }
+
+    async function streamOne(cur, job, st, label, frac0, fracSpan) {
+        if (running && running.cancelled) {
+            throw Object.assign(new Error("cancelled"), { cancelled: true });
+        }
+        const params = {
+            ...printParams({ ...cur, job, copies: 1, path: undefined }),
+            source: "stream",
+            all_black: allBlack(job.bytes, cur.model.black_bit),
+        };
+        delete params.path;
+        const r = await call("printer.print", params, 15000);
+        running.jobId = r.job;
+        const show = (sent) => bar(`${label} · sending`, frac0 + fracSpan * (sent / job.bytes.length));
+        const finished = waitJob(r.job, (d) => {
+            if (d.state !== "sending" && d.state !== "queued") {
+                bar(`${label} · ${d.state}`, frac0 + fracSpan);
+            }
+        });
+        let sendErr = null;
+        try {
+            await streamJob(r.job, job.bytes, r.chunk || st.chunk, {
+                data: (p) => call("printer.data", p),
+                stop: () => !!(running && running.cancelled),
+                onSent: show,
+            });
+        } catch (err) {
+            sendErr = err;
+            if (!err.cancelled) {
+                call("printer.cancel", { job: r.job }).catch(() => {});
+            }
+        }
+        try {
+            await finished;
+        } catch (err) {
+            // the hub's own reason (failed: paper out, link lost) says more
+            // than our "no such streamed job"; our send error when we cancelled
+            throw err.cancelled && sendErr && !sendErr.cancelled ? sendErr : err;
+        }
+        if (sendErr) {
+            throw sendErr;
+        }
     }
 
     async function ready() {
