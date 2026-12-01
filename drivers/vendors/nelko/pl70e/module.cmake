@@ -6,6 +6,7 @@ prn_add_module(nelko_pl70e
     INCLUDES ${PRN_INCLUDE} ${_r}
     TARGETS m33 m0p
     KIND app
+    ESP
     VERSION 0.1.0
     DESCRIPTION "Nelko PL70e-BT label printer (BLE, TSPL)"
     OUTPUT_DIR ${PRN_OUT})

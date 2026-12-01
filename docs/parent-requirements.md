@@ -482,3 +482,24 @@ To check on the parent (no change asked for yet):
 **Done when:** the bench P21 is found by `printer.scan` with `nelko_ble`, connects, and its
 `printer.status` shows an `mtu`; and nelko_ble installs from `sd:/apps/printer/pex/` without a
 reboot.
+
+### R15 (Must for ESP): the BLE printers on the ESP32-C5/C6 images (2026-12-01, against dev-staging db3bef7)
+
+**Goal.** Run printer_hub, nelko_ble (P21) and nelko_pl70e (PL70e-BT) on the ESP32-C5/C6 images. Those images have BLE only, so the Classic printers (PM220 via `nelko_tspl`, the D30 via `phomemo_d30`) stay RP2-only.
+
+**Our side, done on `feature/esp-ble`:**
+- `tools/build.py drivers --arch esp` builds the modules marked `ESP` in their `module.cmake` for `c5` and `c6` into `build/drivers-esp/pex/`, as model A (the SDK has no model B for RISC-V). Sizes: printer_hub 12,316, nelko_ble 16,944, nelko_pl70e 13,152 and printer_virtual 4,404 bytes.
+- nelko_pl70e retries its notify subscribe on `PEX_EBUSY`. On the ESP, only one acknowledged GATT op can be in flight per link. Every write already went through a queue that retries.
+- The submodule on that branch points at dev-staging db3bef7, the first SDK with the c5/c6 targets. The Arm modules build and pass their tests against it too.
+
+**Needed from the parent:**
+1. **pexlink: accept RISC-V label differences.** gcc emits `switch` jump tables as `R_RISCV_ADD32` / `R_RISCV_SUB32` pairs (types 35 and 39) in `.rodata`, and pexlink refuses the module ("unsupported relocation R_RISCV type 35"). When both labels are in the same segment, the pair is a constant at link time and needs no runtime relocation, so pexlink can resolve it. Until then we build with `-fno-jump-tables`, which costs code size and speed in big `switch` statements (the hub, the drivers' state machines).
+2. **The `fs` host group on the ESP images.** printer_hub reads `lfs:/printer/printers.json` and each print job's bitmap file with `pex_fs_open/read/seek/size/stat/close` (`drivers/hub/printer_hub.c:144,655`). The ESP image registers core, log, mem, sched, pex, json, sys, bus, codec and bt, but no fs (`esp32c5/main/pex_esp_groups.c:194`, `pex_host.c:129`). So we expect the hub not to load there. Not yet confirmed on the board: see item 3. Read-only access to LittleFS would do for a start; the async open callback the RP2 uses for `sd:/` isn't needed.
+3. **Installing without a LittleFS copy.** `pex.install` on the ESP reads only `pex/<name>.c6.pex` from LittleFS. On the C6, LittleFS (384 KB) is full: a 12 KB upload fails with "write failed". Some ways out:
+   - an install that streams an HTTP upload into the PEX partition (R11 item 1's push session behind `PUT /api/pex/install`);
+   - remove a module's file once it is installed (`pex/anker.c6.pex`, 48 KB, is already in the partition; that's the owner's call);
+   - a bigger LittleFS on the C5.
+4. **Room for print jobs.** The app uploads a job's bitmap as a file that the hub streams to the driver. A P21 label (96 × 320 dots) is 3.8 KB, which fits anywhere. A PL70e 4×6 label (812 × 1218 dots) is about 124 KB, which fits neither the C6's LittleFS nor its 72 KB pool. Either the ESP gets file room for one job, or we add a streamed job path, where the app sends rows over the websocket to the hub with flow control. The second is ours to build, in printer_hub and the web app; tell us which you prefer.
+5. **Question: model A after boot on the ESP.** `pex.installed` on the C6 shows anker with `xip_ready:false` and `rw_area 0` (plus a new `rw_room`). Does a model A module installed after boot run in place on the ESP, or from RAM as on the RP2 (R11 item 3)? With no model B for RISC-V, this decides whether a driver update needs a reboot there.
+
+**Done when:** on the Xiao C6, printer_hub and nelko_ble install and load, the P21 is found by `printer.scan`, and a 14×40 test label prints. Then the same for the PL70e at 3×1, and at 4×6 once item 4 is settled.

@@ -7,6 +7,7 @@ prn_add_module(nelko_ble
     INCLUDES ${PRN_INCLUDE} ${_r}
     TARGETS m33 m0p
     KIND app
+    ESP
     VERSION 0.1.0
     DESCRIPTION "Nelko TSPL printers over BLE: P21"
     OUTPUT_DIR ${PRN_OUT})

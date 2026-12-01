@@ -402,7 +402,9 @@ static int tick(void *arg) {
     case ST_DISCOVER:
         if (s_ev_down) { drop_link("link lost"); break; }
         if (find_pipe()) {
-            pex_bt_subscribe(s_addr, s_nchr, 1);
+            /* a host may take one acknowledged GATT op per link at a time (the
+             * ESP images): busy means try again on the next tick */
+            if (pex_bt_subscribe(s_addr, s_nchr, 1) == PEX_EBUSY) { break; }
             s_mtu = pex_bt_mtu(s_addr);
             s_rx.n = 0;
             s_backoff_n = 0;
